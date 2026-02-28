@@ -1,0 +1,94 @@
+
+DeePic Pipeline Complete Logic Breakdown
+Let me walk you through the thinking behind every architectural decision, from first principles.
+
+The Core Problem We're Solving
+A language model, left to its own devices, will confabulate. Ask it to write a radiology report and it might invent lesion counts, fabricate measurements, mention contrast enhancement when none was given, or reference treatment history that doesn't exist. In medicine, a single fabricated number can cause real patient harm.
+So the entire architecture is built around one philosophy:
+
+The model's job is to arrange pre-verified facts into language NOT to generate facts.
+
+Every design decision flows from this.
+
+Stage 1 GroundedFactExtractor
+The problem it solves: The raw JSON from DeePic has data scattered across three endpoints (contour_endpoint, morphometrics, comparison_endpoint). If we dump the raw JSON into a prompt, the model has to parse it, and during parsing it can misread, misattribute, or skip fields — introducing errors before it even starts writing.
+The solution: We extract everything first in Python, where we have deterministic control. The extractor:
+
+Pulls every number into a named variable with a clear label
+Pre-formats the prior date (2025-08-12 → August 12, 2025) because if the model does the formatting, it might get it wrong
+Pre-computes clinical language like resolved_str and disease_activity deterministically  sentences the model would otherwise have to invent
+Runs a consistency check: new + stable + resolved must equal total. If DeePic's own data is inconsistent, we catch it here and warn before the model ever sees it
+
+The key insight is: anything Python can compute correctly, we should never ask the LLM to compute.
+
+Stage 2  The 4-Layer Prompt Architecture
+Layer A: System Persona
+This isn't just "pretend you're a radiologist." It's a behavioral contract with six hard constraints written as explicit rules:
+
+CONSTRAINT-1: No numbers unless they appear verbatim in the evidence register
+CONSTRAINT-2: No findings beyond what the JSON/images support
+CONSTRAINT-3: RadLex terminology only
+CONSTRAINT-4: Numerical consistency must hold
+CONSTRAINT-5: Always cite the exact prior date
+CONSTRAINT-6: All 6 sections must appear in order
+
+Why explicit numbered constraints? Because models respond better to structured rules than to vague instructions like "be accurate." Numbered constraints also make the model's violations auditable — if it breaks CONSTRAINT-2, we know exactly what it did wrong.
+Layer B: Evidence Register
+This is borrowed from retrieval-augmented generation (RAG) logic, applied to structured data. Instead of letting the model rely on its training knowledge for numbers, we give it a numbered citation system:
+[E-5]  Total Lesion Count    : 14
+[E-6]  Total Lesion Burden   : 314.5 mm²
+[E-8]  New Interval Lesions  : 2
+The prompt then instructs the model to cite [E-N] when making claims. This does two things: it forces the model to look up facts rather than recall them from parametric memory, and it creates an auditable chain from JSON → evidence → report sentence.
+Layer C: Chain-of-Thought Scaffold
+This is the most important innovation in the prompt. Standard prompting asks the model to jump straight from input to report. Chain-of-thought forces it to reason before writing.
+The 6 steps are:
+
+Verify numerical consistency recompute the totals before the model uses them
+Interpret temporal change what do the new/stable/resolved counts actually mean clinically?
+Anatomical localization what does periventricular + juxtacortical distribution mean for MS diagnosis?
+Clinical significance what is the overall disease status?
+Negative findings inventory what can we confidently say is ABSENT? (This prevents the model from mentioning things it can't see)
+Impression synthesis rules the order in which to write the impression, from most to least clinically important
+
+Why does this reduce hallucinations? Because hallucinations most often occur when a model tries to do reasoning and writing simultaneously. By separating the two passes — reason first, write second the model has already worked out what it will say before committing to text.
+Layer D: Format Specification
+This pins each section to its evidence source at the field level:
+
+COMPARISON: → use exactly [E-4], format it this specific way
+FINDINGS paragraph 1 → use [E-5], [E-11], [E-6], nothing else
+IMPRESSION → follow the Step 6 ordering
+
+This eliminates ambiguity about what goes where, which is a common source of model errors.
+
+Stage 3 — Model Inference Settings
+Greedy decoding (do_sample=False) We deliberately turn off all randomness. Temperature sampling makes outputs more "creative" but also more likely to drift from the evidence. For a clinical report, we want the most probable next token every time — the model's best guess, not a random sample.
+Repetition penalty Without this, models sometimes loop on phrases. The penalty suppresses this.
+Length penalty Encourages the model to write complete reports rather than stopping early.
+
+Stage 4 The HallucinationFirewall
+Three independent checks run after inference:
+Layer 1 Numerical Grounding: We extract every number from the model's output using a regex, then check each one against a whitelist of allowed values (the pinned facts). Any number above 10 that isn't in the whitelist is flagged as potentially fabricated. Why above 10? Small numbers like 1, 2, 3 appear naturally in numbered lists and aren't meaningful signals.
+Layer 2 Section Completeness: Simple membership check. All 6 sections must appear. If the model ran out of tokens or stopped early, we catch it here.
+Layer 3 Forbidden Patterns: A curated list of 9 hallucination signatures specific to this domain:
+
+enhancement / contrast  no contrast was administered, so mentioning it is fabrication
+EDSS  a clinical score not present in the input data
+treatment history not provided
+hemorrhage, tumor, stroke, infarct  not assessed by this scan type/protocol
+N/A, signs the model didn't complete the task
+as mentioned above a copy-looping signature
+
+Each pattern is drawn from real failure modes of language models on medical tasks.
+
+Stage 5 The Fallback Strategy
+If any firewall layer fails, we don't try to fix the model output we discard it entirely and use the deterministic template. This is a deliberate choice.
+Trying to patch a hallucinated report (removing bad sentences, fixing numbers) is dangerous because you might miss something. A clean template built entirely from the GroundedFactExtractor's pinned facts has mathematically zero hallucination risk — every sentence is a Python f-string referencing a validated variable.
+The fallback isn't a consolation prize. In a production medical system, the template output is arguably safer than the LLM output, because it's fully traceable.
+
+The Overall Philosophy
+The pipeline treats the LLM as an unreliable expert talented at structuring language and clinical reasoning, but prone to confabulation under uncertainty. So we:
+
+Remove all uncertainty before the model sees anything (GroundedFactExtractor)
+Constrain the model's degrees of freedom through the prompt (4-layer prompt)
+Verify its output independently of what it claims (HallucinationFirewall)
+Maintain a ground-truth alternative that doesn't depend on the model at all (Template)
